@@ -2,6 +2,7 @@ package jwt
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -16,13 +17,13 @@ type Claims interface {
 // https://tools.ietf.org/html/rfc7519#section-4.1
 // See examples for how to use this with your own claim types
 type StandardClaims struct {
-	Audience  string `json:"aud,omitempty"`
-	ExpiresAt int64  `json:"exp,omitempty"`
-	Id        string `json:"jti,omitempty"`
-	IssuedAt  int64  `json:"iat,omitempty"`
-	Issuer    string `json:"iss,omitempty"`
-	NotBefore int64  `json:"nbf,omitempty"`
-	Subject   string `json:"sub,omitempty"`
+	Audience  ClaimStrings `json:"aud,omitempty"`
+	ExpiresAt int64        `json:"exp,omitempty"`
+	Id        string       `json:"jti,omitempty"`
+	IssuedAt  int64        `json:"iat,omitempty"`
+	Issuer    string       `json:"iss,omitempty"`
+	NotBefore int64        `json:"nbf,omitempty"`
+	Subject   string       `json:"sub,omitempty"`
 }
 
 // Validates time based claims "exp, iat, nbf".
@@ -90,15 +91,24 @@ func (c *StandardClaims) VerifyNotBefore(cmp int64, req bool) bool {
 
 // ----- helpers
 
-func verifyAud(aud string, cmp string, required bool) bool {
-	if aud == "" {
+// Compares the aud claim against cmp.
+// Per RFC 7519 §4.1.3 the aud claim may be a single string or a list of
+// strings. When it is a list, the token is intended for any of the listed
+// audiences, so a single match is sufficient.
+// If required is false, this method will return true if the value matches or is unset.
+func verifyAud(aud []string, cmp string, required bool) bool {
+	if len(aud) == 0 {
 		return !required
 	}
-	if subtle.ConstantTimeCompare([]byte(aud), []byte(cmp)) != 0 {
-		return true
-	} else {
-		return false
+
+	// use subtle.ConstantTimeCompare to prevent timing attacks.
+	for _, a := range aud {
+		if subtle.ConstantTimeCompare([]byte(a), []byte(cmp)) != 0 {
+			return true
+		}
 	}
+
+	return false
 }
 
 func verifyExp(exp int64, now int64, required bool) bool {
@@ -131,4 +141,43 @@ func verifyNbf(nbf int64, now int64, required bool) bool {
 		return !required
 	}
 	return now >= nbf
+}
+
+// ----- helpers for the string-or-array `aud` claim
+
+// Per RFC 7519 §4.1.3 the aud claim may be either a single string or an
+// array of strings. ClaimStrings models that dual form so that
+// StandardClaims.Audience can be round-tripped regardless of which shape a
+// token uses.
+//
+// A single-element slice marshals as a bare JSON string; a multi-element
+// slice marshals as a JSON array. Unmarshaling accepts either shape.
+
+// ClaimStrings represents the string-or-array form of a claim such as `aud`.
+type ClaimStrings []string
+
+// UnmarshalJSON accepts both the single-string ("aud":"x") and the array
+// ("aud":["x","y"]) encodings allowed by RFC 7519 §4.1.3.
+func (s *ClaimStrings) UnmarshalJSON(data []byte) error {
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		*s = []string{single}
+		return nil
+	}
+
+	var multi []string
+	if err := json.Unmarshal(data, &multi); err != nil {
+		return err
+	}
+	*s = multi
+	return nil
+}
+
+// MarshalJSON encodes a single audience as a bare string and multiple
+// audiences as a JSON array, matching the canonical JWT encoding.
+func (s ClaimStrings) MarshalJSON() ([]byte, error) {
+	if len(s) == 1 {
+		return json.Marshal(s[0])
+	}
+	return json.Marshal([]string(s))
 }
